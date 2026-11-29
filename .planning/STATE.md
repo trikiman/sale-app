@@ -15,6 +15,26 @@ progress:
 
 *Session checkpoint 2026-10-19 (ops review). Milestone v1.26 remains shipped/archived. Operator milestone "Telegram Favorites Notifications" verified end-to-end on prod and closed as working. Green-уценка confirmed morning-only (VkusVill stock reality, not a bug). RU VLESS pool degraded to 1/5 — scraping survives on the manual trojan seed floor; pool replenishment is the top candidate for the next milestone.*
 
+## 2026-11-29 08:16 MSK — мульти-батч подтверждён на живом объёме (50 карточек)
+
+`/admin/logs?n=300` (через `socks5h://127.0.0.1:10870`): модалка отдала 50 карточек и
+проход прошёл **пятью** партиями подряд, без падения окна:
+
+```
+Modal loaded: 50 cards
+Step 3.1.3: Adding 50 items to cart...
+Batch 0-10: added 10 (running total 10, in scope 100/50)
+Batch 10-20: added 10 (running total 20, in scope 100/50)
+Batch 20-30: added 10 (running total 30, in scope 100/50)
+Batch 30-40: added 10 (running total 40, in scope 100/50)
+Batch 40-50: added 10 (running total 50, in scope 100/50)
+Added 50/50 items to cart
+```
+
+Вывод: партиционирование работает на объёме в 5 раз больше прежнего окна (10) и
+заканчивается честным `Added 50/50`. Ограничение то же, что и раньше: это 50 карточек,
+не 179-очередь; `Inline add-to-cart` в окне нет — шли по модалке.
+
 ## 2026-11-28 13:52 MSK — v1.30 закрыт: приёмка 4/4, токен ротирован
 
 `scripts/phase96_acceptance.py` дважды `exit 0` (13:20 и 13:52): `healthy`, 927 циклов
