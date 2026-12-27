@@ -5,6 +5,7 @@ import { formatSaleWindow } from './saleWindow'
 import { getHistorySearchState } from './historySearchState'
 
 const API_BASE = '/api'
+const EMPTY_STALE = new Set()
 
 // Category emoji map (shared with App.jsx)
 const CATEGORY_EMOJI = {
@@ -82,7 +83,10 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
   const tc = TYPE_COLORS[type] || TYPE_COLORS.green
   const hasSales = product.total_sale_count > 0
   const isGhost = !hasSales && !product.is_currently_on_sale
-  const searchState = searchActive ? getHistorySearchState(product) : null
+  const staleCurrent = product.staleCurrent === true
+  const searchState = staleCurrent
+    ? { kind: 'history', label: 'Архивная запись', detail: 'Актуальность скидки не подтверждена' }
+    : searchActive ? getHistorySearchState(product) : null
 
   const handleFavClick = (e) => {
     e.stopPropagation()
@@ -94,7 +98,7 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
       className={`hcard ${isGhost ? 'hcard-ghost' : ''} anim-fade`}
       onClick={() => onClick(product)}
       // eslint-disable-next-line react/forbid-dom-props -- TODO(v1.27): per-card theme tint is dynamic from TYPE_COLORS; refactor via CSS custom properties driven by data-attr (data-type) on the card
-      style={{ cursor: 'pointer', transition: 'transform 0.2s, box-shadow 0.2s', ...(hasSales ? { background: tc.bg, borderColor: tc.border } : {}) }}
+      style={{ cursor: 'pointer', transition: 'transform 0.2s, box-shadow 0.2s', ...(hasSales && !staleCurrent ? { background: tc.bg, borderColor: tc.border } : {}) }}
     >
       {/* Image section */}
       <div className="hcard-image-wrap">
@@ -111,7 +115,7 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
         )}
 
         {/* Type badge — top left */}
-        {hasSales && product.avg_discount_pct > 0 && (
+        {hasSales && !staleCurrent && product.avg_discount_pct > 0 && (
           // eslint-disable-next-line react/forbid-dom-props -- TODO(v1.27): badge color is dynamic per-type from TYPE_COLORS; refactor via data-type attr + CSS custom property
           <span className="hcard-type-badge" style={{ background: tc.badge }}>
             {type === 'green' ? 'Зелёные' : type === 'red' ? 'Красные' : 'Жёлтые'} {Math.round(product.avg_discount_pct)}%
@@ -146,7 +150,11 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
           </div>
         )}
 
-        {hasSales ? (
+        {staleCurrent ? (
+          <div className="hcard-no-data">
+            <span>История: {product.last_sale_at ? String(product.last_sale_at).slice(0, 10) : 'дата не указана'}</span>
+          </div>
+        ) : hasSales ? (
           <>
             {/* Price row */}
             <div className="hcard-price-row">
@@ -220,7 +228,7 @@ const SORTS = [
   { id: 'alphabetical', label: 'А-Я' },
 ]
 
-export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(), onToggleFavorite, userId: _userId, historyState }) {
+export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(), onToggleFavorite, userId: _userId, historyState, staleTypes = EMPTY_STALE, staleCurrentIds = EMPTY_STALE }) {
   const restore = useRef(historyState?.current || null)
   const restoring = useRef(Boolean(restore.current))
   const [loadError, setLoadError] = useState(null)
@@ -418,9 +426,9 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
     if (!g || !g.subgroups || g.subgroups.length < 2) return []
     return [
       { id: null, label: 'Все' },
-      ...g.subgroups.map(sg => ({ id: sg.name, label: `${sg.name} (${sg.count})` }))
+      ...g.subgroups.map(sg => ({ id: sg.name, label: staleTypes.size ? sg.name : `${sg.name} (${sg.count})` }))
     ]
-  }, [selectedGroup, allGroups])
+  }, [selectedGroup, allGroups, staleTypes])
 
   // Debounced search — auto-clear type filters so search isn't silently restricted
   const handleSearchChange = (e) => {
@@ -456,11 +464,20 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
 
   // Apply client-side favorites filter
   const favoriteIds = useMemo(() => new Set([...favorites].map(String)), [favorites])
+  const visibleHistory = products.flatMap(p => {
+    const staleCurrent = Object.hasOwn(TYPE_COLORS, p.currentSaleType)
+      ? staleTypes.has(p.currentSaleType)
+      : staleCurrentIds.has(String(p.id)) || (p.is_currently_on_sale && (p.last_sale_type ? staleTypes.has(p.last_sale_type) : staleTypes.size > 0))
+    if (!staleCurrent) return [p]
+    if (!(p.total_sale_count > 0)) return []
+    return [{ ...p, currentSaleType: null, is_currently_on_sale: false, staleCurrent: true }]
+  })
   const displayProducts = isClientFilter
-    ? products.filter(p => favoriteIds.has(String(p.id)))
-    : products
+    ? visibleHistory.filter(p => favoriteIds.has(String(p.id)))
+    : visibleHistory
 
-  const productCount = isClientFilter ? displayProducts.length : total
+  const filteredCount = staleTypes.size > 0 || staleCurrentIds.size > 0
+  const productCount = isClientFilter || filteredCount ? displayProducts.length : total
   return (
     <div className="history-page">
       {/* Header */}
@@ -469,7 +486,7 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
           <button className="history-back-btn" onClick={onBack}>← Назад</button>
           <h1 className="history-title">📊 История скидок</h1>
           <div className="history-total">
-            {productCount > 0 && <span>{productCount.toLocaleString('ru-RU')} {productNoun(productCount)}</span>}
+            {(productCount > 0 || filteredCount) && <span>{filteredCount && !isClientFilter ? 'Показано ' : ''}{productCount.toLocaleString('ru-RU')} {productNoun(productCount)}</span>}
           </div>
         </div>
 
@@ -506,7 +523,8 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
                   } : {}}
                 >
                   {f.label}
-                  {f.id === 'favorites' && favorites.size > 0 && (
+                  {/* Raw favorite IDs include hidden stale items; do not claim a total until sources recover. */}
+                  {f.id === 'favorites' && !filteredCount && favorites.size > 0 && (
                     <span className="history-chip-count">{favorites.size}</span>
                   )}
                 </button>
@@ -577,9 +595,11 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
               {specialFilter === 'favorites' ? '⭐' : '🔍'}
             </div>
             <div>
-              {specialFilter === 'favorites'
-                ? 'Нет избранных товаров в истории'
-                : 'Ничего не найдено'}
+              {filteredCount && page < totalPages
+                ? 'На загруженных страницах нет отображаемых товаров'
+                : specialFilter === 'favorites'
+                  ? 'Нет избранных товаров в истории'
+                  : 'Ничего не найдено'}
             </div>
             {(searchInput || hasActiveFilter) && (
               <button
@@ -615,12 +635,15 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
 
             {page >= totalPages && displayProducts.length > 0 && (
               <div className="history-end">
-                Показано {displayProducts.length} из {isClientFilter ? displayProducts.length : total}
+                Показано {displayProducts.length}{filteredCount ? '' : ` из ${isClientFilter ? displayProducts.length : total}`}
               </div>
             )}
           </>
         )}
       </div>
+      {filteredCount && !isClientFilter && !loading && !loadingMore && page < totalPages && (
+        <button className="history-chip" onClick={() => fetchProducts(loadError?.pageNum || page + 1, true, activeRequest.current)}>Загрузить ещё</button>
+      )}
     </div>
   )
 }

@@ -1,109 +1,64 @@
-// v1.26 Phase 83 Plan 83-03 (TEST-02): pins the two stale-banner
-// variants + empty-fresh case.
-//
-// Regression targets:
-// - v1.22 UX-COPY-01: thin yellow line reads "Источники устарели"
-//   (not "Данные устарели — conflicts with header Обновлено: HH:MM)
-// - v1.24 UX-STALE-02: prominent bordered card shown only when all 3
-//   sources stale, with ⏳ icon + estimatedRecoveryS-derived hint
-// - State Patterns > Stale compliance: role="status", aria-live="polite"
-
+// A1951 replaces the old "preserved prices" copy contract.
 import { describe, it, expect } from 'vitest'
 import { render } from '@testing-library/react'
-import StaleBanner from '../StaleBanner'
+import StaleBanner, {formatSourceAge, formatHiddenSource} from '../StaleBanner'
 
-describe('StaleBanner snapshot', () => {
-  it('renders nothing when data is fresh', () => {
-    const { container } = render(
-      <StaleBanner dataStale={false} staleAll={null} staleColorLabels={[]} />
-    )
+const nowMs = Date.parse('2026-12-27T16:47:30Z')
+const source = {green:{updatedAt:'2026-12-25T20:54:30Z',ageMinutes:2633,isStale:true},
+  red:{updatedAt:'2026-12-27T16:34:30+00:00',ageMinutes:13,isStale:true},
+  yellow:{status:'missing',exists:false,isStale:true}}
+const types=(...colors)=>new Set(colors)
+
+describe('A1951 StaleBanner', () => {
+  it('renders nothing when fresh even when empty', () => {
+    const {container}=render(<StaleBanner staleTypes={types()} sourceFreshness={{}} />)
     expect(container.firstChild).toBeNull()
   })
-
-  it('renders thin yellow banner when dataStale && !staleAll (partial staleness)', () => {
-    const { container } = render(
-      <StaleBanner
-        dataStale={true}
-        staleAll={null}
-        staleColorLabels={['🟢 7 мин', '🔴 9 мин']}
-      />
-    )
-    const banner = container.firstChild
-    expect(banner).toBeInTheDocument()
-    // v1.22 UX-COPY-01: copy rescoped from "Данные устарели" to
-    // "Источники устарели" (plural, with per-color ages inline).
-    expect(banner).toHaveTextContent('Источники устарели')
-    expect(banner).toHaveTextContent('🟢 7 мин')
-    expect(banner).toHaveTextContent('🔴 9 мин')
-    // Style guide v2 thin-line pattern: anim-scale + yellow variant
-    expect(banner).toHaveClass('anim-scale')
-    expect(banner.className).toMatch(/bg-yellow-500/)
-
-    expect(banner).toMatchSnapshot()
+  it('renders one explicit hidden-color line independently of aggregate stale flag', () => {
+    const {container}=render(<StaleBanner staleTypes={types('green')} sourceFreshness={source} nowMs={nowMs} />)
+    const b=container.firstChild
+    expect(b).toHaveAttribute('role','status')
+    expect(b).toHaveAttribute('aria-live','polite')
+    expect(b).toHaveTextContent('Зелёные не обновлялись с 25 декабря, 23:54 (МСК), поэтому скрыты')
+    expect(b).toHaveTextContent('1 д. 19 ч.')
+    expect(b).not.toHaveTextContent('Красные')
+    expect(b).not.toHaveTextContent('2633 мин')
+    expect(b.className).toMatch(/bg-yellow-500/)
   })
-
-  it('renders prominent bordered card when staleAll is set (pool-outage case)', () => {
-    const { container } = render(
-      <StaleBanner
-        dataStale={true}
-        staleAll={{ ageMinutesMax: 12, oldestColor: 'green', estimatedRecoveryS: 180 }}
-        staleColorLabels={['🟢 12 мин', '🔴 11 мин', '🟡 10 мин']}
-      />
-    )
-    const banner = container.firstChild
-    expect(banner).toBeInTheDocument()
-    expect(banner).toHaveClass('stale-banner-prominent')
-    // A11y contract per style guide v2 State Patterns > Stale
-    expect(banner).toHaveAttribute('role', 'status')
-    expect(banner).toHaveAttribute('aria-live', 'polite')
-
-    // v1.24 UX-STALE-02 copy
-    expect(banner).toHaveTextContent('Данные устарели')
-    expect(banner).toHaveTextContent('⏳')
-    // Recovery hint: estimatedRecoveryS=180 -> ~3 мин
-    expect(banner).toHaveTextContent('через ~3 мин')
-    // Per-source ages inline
-    expect(banner).toHaveTextContent('🟢 12 мин')
-
-    expect(banner).toMatchSnapshot()
+  it('shows all three separately and no recovery promise/cached prices', () => {
+    const {container}=render(<StaleBanner staleAll={{estimatedRecoveryS:180}} staleTypes={types('green','red','yellow')} sourceFreshness={source} nowMs={nowMs} />)
+    const b=container.firstChild
+    expect(b).toHaveClass('stale-banner-prominent')
+    expect(b.querySelectorAll('.stale-banner-prominent-sources')).toHaveLength(3)
+    expect(b).toHaveTextContent('Красные не обновлялись с 27 декабря, 19:34 (МСК)')
+    expect(b).toHaveTextContent('Жёлтые: источник недоступен, поэтому скрыты')
+    expect(b).not.toHaveTextContent(/последние известные цены|через ~|0 товаров/i)
   })
-
-  it('falls back to 3-minute recovery hint when estimatedRecoveryS is missing', () => {
-    const { container } = render(
-      <StaleBanner
-        dataStale={true}
-        staleAll={{ ageMinutesMax: 5 }}
-        staleColorLabels={[]}
-      />
-    )
-    // Default is 180s -> Math.round(180/60)=3
-    expect(container.firstChild).toHaveTextContent('через ~3 мин')
+  it('does not claim unknown aggregate implies hiding a known type', () => {
+    const {container}=render(<StaleBanner dataStale staleTypes={types()} />)
+    expect(container.firstChild).toHaveTextContent('Свежесть источников не подтверждена')
+    expect(container.firstChild).not.toHaveTextContent('скрыты')
   })
-
-  it('falls back to bare "Источники" label when staleColorLabels is empty', () => {
-    const { container } = render(
-      <StaleBanner
-        dataStale={true}
-        staleAll={{ estimatedRecoveryS: 300 }}
-        staleColorLabels={[]}
-      />
-    )
-    // No ":" separator when labels list is empty
-    const sourcesSpan = container.querySelector('.stale-banner-prominent-sources')
-    expect(sourcesSpan).toHaveTextContent('Источники')
-    expect(sourcesSpan.textContent.trim()).toBe('Источники')
+  it('uses honest invalid/future and missing date fallback', () => {
+    expect(formatHiddenSource('green',{updatedAt:'invalid'}, {nowMs})).toContain('нет подтверждённого времени обновления')
+    expect(formatHiddenSource('red',{updatedAt:'2027-01-01T00:00:00Z'},{nowMs})).toContain('нет подтверждённого времени обновления')
+    expect(formatHiddenSource('yellow',{exists:false},{nowMs})).toContain('источник недоступен')
   })
-
-  it('staleAll takes precedence over dataStale (prominent wins over thin line)', () => {
-    const { container } = render(
-      <StaleBanner
-        dataStale={true}
-        staleAll={{ estimatedRecoveryS: 240 }}
-        staleColorLabels={['🟢 15 мин']}
-      />
-    )
-    expect(container.querySelector('.stale-banner-prominent')).toBeInTheDocument()
-    // Thin-line yellow variant should NOT render concurrently
-    expect(container.querySelector('.bg-yellow-500\\/20')).not.toBeInTheDocument()
+  it('uses readable finite age, not minute numbers for hours/days', () => {
+    expect(formatSourceAge(5.4)).toBe('6 мин.')
+    expect(formatSourceAge(60)).toBe('1 ч.')
+    expect(formatSourceAge(1440)).toBe('1 д. 0 ч.')
+    expect(formatSourceAge(2633)).toBe('1 д. 19 ч.')
+    expect(formatSourceAge(NaN)).toBe('')
+    expect(formatSourceAge(-1)).toBe('')
   })
+})
+
+it('matches observed public response naive UTC source, no stale count or fake ETA', () => {
+  const actualNow=Date.parse('2026-12-27T16:58:24Z')
+  const observed={updatedAt:'2026-12-25T20:54:30',ageMinutes:2643.9,staleThresholdMinutes:45,status:'stale',isStale:true}
+  const {container}=render(<StaleBanner staleTypes={types('green')} sourceFreshness={{green:observed}} nowMs={actualNow} observedAtMs={actualNow}/>)
+  expect(container.firstChild).toHaveTextContent('Зелёные не обновлялись с 25 декабря, 23:54 (МСК), поэтому скрыты')
+  expect(container.firstChild).toHaveTextContent('1 д. 20 ч.')
+  expect(container.firstChild).not.toHaveTextContent(/30 товаров|2643\.9 мин|через ~/)
 })

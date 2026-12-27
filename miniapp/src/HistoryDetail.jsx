@@ -4,6 +4,7 @@ import { getAuthHeaders } from './api'
 import { formatSaleWindow } from './saleWindow'
 
 const API_BASE = '/api'
+const EMPTY_STALE = new Set()
 
 const DAY_NAMES = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 const TYPE_COLORS = {
@@ -204,7 +205,7 @@ function SaleLog({ sessions }) {
 }
 
 // ─── Main detail page ────────────────────────────────────
-export default function HistoryDetail({ productId, onBack }) {
+export default function HistoryDetail({ productId, onBack, staleTypes = EMPTY_STALE, staleCurrentIds = EMPTY_STALE }) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -260,8 +261,19 @@ export default function HistoryDetail({ productId, onBack }) {
     )
   }
 
-  const { product, prediction, sessions } = data
+  const { product } = data
+  const rawSessions = data.sessions || []
+  const hasFreshActive = rawSessions.some(s => s?.is_active && Object.hasOwn(TYPE_COLORS, s.type) && !staleTypes.has(s.type))
+  const staleRecord = (!hasFreshActive && staleCurrentIds.has(String(productId))) || rawSessions.some(s => s?.is_active && (s.type ? staleTypes.has(s.type) : staleTypes.size > 0))
+  const sessions = rawSessions.filter(s => !s?.is_active || !(s.type ? staleTypes.has(s.type) : staleTypes.size > 0))
+  const prediction = staleRecord ? null : data.prediction
   const calendar = prediction?.calendar || []
+  if (staleRecord && !sessions.length) return (
+    <div className="hd-page">
+      <button className="history-back-btn" onClick={onBack}>← Назад к списку</button>
+      <div className="history-empty">Данные об актуальной скидке устарели и скрыты. Подтверждённых записей истории нет.</div>
+    </div>
+  )
   const typeColor = TYPE_COLORS[product?.last_sale_type] || TYPE_COLORS.green
   const typeName = product?.last_sale_type === 'green' ? 'Зелёные' :
     product?.last_sale_type === 'red' ? 'Красные' : 'Жёлтые'
@@ -283,14 +295,15 @@ export default function HistoryDetail({ productId, onBack }) {
         <div className="hd-hero-info">
           <div className="hd-hero-name">{product?.name || 'Товар'}</div>
           <div className="hd-hero-cat">{product?.category || ''}</div>
+          {staleRecord && <div>Актуальность скидки не подтверждена. Ниже — записи истории.</div>}
           <div className="hd-hero-prices">
-            {product?.last_known_price > 0 && (
+            {!staleRecord && product?.last_known_price > 0 && (
               // eslint-disable-next-line react/forbid-dom-props -- TODO(v1.27): hero price color is dynamic per-type; refactor via data-type attr + CSS custom property
               <span className="hd-hero-price" style={{ color: typeColor }}>
                 {product.last_known_price} ₽
               </span>
             )}
-            {product?.last_old_price > 0 && (
+            {!staleRecord && product?.last_old_price > 0 && (
               <span className="hd-hero-old">{product.last_old_price} ₽</span>
             )}
             {prediction?.max_discount > 0 && (
@@ -302,7 +315,7 @@ export default function HistoryDetail({ productId, onBack }) {
           </div>
         </div>
         <div className="hd-hero-right">
-          {product?.last_sale_type && (
+          {!staleRecord && product?.last_sale_type && (
             // eslint-disable-next-line react/forbid-dom-props -- TODO(v1.27): type pill bg/text are dynamic per-type; refactor via data-type attr + CSS custom properties
             <span className="hd-type-pill" style={{ background: typeColor + '22', color: typeColor }}>
               {typeName} {prediction?.max_discount || ''}%
@@ -314,7 +327,7 @@ export default function HistoryDetail({ productId, onBack }) {
       {/* ─── 3-column layout ─── */}
       <div className="hd-main-3col">
         {/* LEFT: Stats + Prediction + Day Pattern */}
-        <div className="hd-col">
+        {!staleRecord && <div className="hd-col">
           <div className="hd-section-title">📊 Статистика</div>
           <div className="hd-stats-grid">
             <div className="hd-stat-box">
@@ -369,13 +382,13 @@ export default function HistoryDetail({ productId, onBack }) {
           )}
 
           <DayPattern pattern={prediction?.day_pattern} />
-        </div>
+        </div>}
 
         {/* CENTER: Calendar + Hour chart */}
-        <div className="hd-col hd-col-center">
+        {!staleRecord && <div className="hd-col hd-col-center">
           <CalendarHeatmap calendar={calendar} sessions={sessions} />
           <HourChart distribution={prediction?.hour_distribution} />
-        </div>
+        </div>}
 
         {/* RIGHT: Sale log */}
         <div className="hd-col">

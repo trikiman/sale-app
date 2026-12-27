@@ -4,6 +4,7 @@ import ProductDetail from './ProductDetail'
 import CartQuantityControl from './CartQuantityControl'
 import ProductCard from './ProductCard'
 import StaleBanner from './StaleBanner'
+import { getStaleTypes, visibleCatalogProducts, getSourceAgeMinutes } from './sourceVisibility'
 const HistoryPage = lazy(() => import('./HistoryPage'))
 const HistoryDetail = lazy(() => import('./HistoryDetail'))
 import { buildCategoryRunView } from './categoryRunStatus'
@@ -56,6 +57,42 @@ function normalizeProductsPayload(items) {
   return items
     .filter((p) => p && String(p.id ?? '').trim() !== '')
     .map((p) => ({ ...p, category: normalizeCategory(p.category) }))
+}
+
+// Partial catalog responses may omit one source. Carry its previous evidence
+// rather than clearing its hidden state or renewing its old age at receipt.
+function mergeSourceEvidence(previous, data, nowMs) {
+  const colors = ['green', 'red', 'yellow']
+  const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+  const record = value => Boolean(value && typeof value === 'object' && !Array.isArray(value))
+  const incoming = data.sourceFreshness
+  if (!record(incoming) || !colors.some(color => own(incoming, color))) {
+    return data.staleAll ? { ...previous, staleAll: data.staleAll } : previous
+  }
+  const prior = record(previous.sourceFreshness) ? previous.sourceFreshness : {}
+  const sourceFreshness = {}
+  for (const color of colors) {
+    if (own(incoming, color)) {
+      sourceFreshness[color] = incoming[color]
+      continue
+    }
+    const before = prior[color]
+    if (record(before)) {
+      const carried = { ...before }
+      // Never normalize a corrupt age into apparently fresh evidence.
+      if (before.ageMinutes == null || (typeof before.ageMinutes === 'number' && Number.isFinite(before.ageMinutes) && before.ageMinutes >= 0)) {
+        const age = getSourceAgeMinutes(before, { nowMs, observedAtMs: previous.sourceObservedAtMs })
+        if (age !== null) carried.ageMinutes = age
+      }
+      if (previous.staleAll) carried.isStale = true
+      sourceFreshness[color] = carried
+    } else if (own(prior, color)) {
+      sourceFreshness[color] = before
+    } else if (previous.staleAll) {
+      sourceFreshness[color] = { isStale: true, status: 'stale' }
+    }
+  }
+  return { sourceFreshness, sourceObservedAtMs: nowMs, staleAll: data.staleAll || null }
 }
 
 function buildCartItemMap(items = []) {
@@ -182,7 +219,7 @@ function App() {
   const [toastMessage, setToastMessage] = useState(null)
   const [updatedAt, setUpdatedAt] = useState(() => initialProductsCache?.updatedAt || null)
   const updatedAtRef = useRef(initialProductsCache?.updatedAt || null)
-  const freshnessSignatureRef = useRef(JSON.stringify(initialProductsCache?.sourceFreshness || {}))
+  const freshnessSignatureRef = useRef(JSON.stringify([initialProductsCache?.sourceFreshness || {}, initialProductsCache?.staleAll || null]))
   const [favorites, setFavorites] = useState(new Set())
   const [userId] = useState(() => {
     // Check if we previously linked a Telegram account
@@ -218,6 +255,16 @@ function App() {
   // authorization for what is usually just VkusVill having no уценка yet.
   const [greenEmptyReason, setGreenEmptyReason] = useState(() => initialProductsCache?.greenEmptyReason ?? null)
   const [sourceFreshness, setSourceFreshness] = useState(() => initialProductsCache?.sourceFreshness || null)
+  const [sourceObservedAtMs, setSourceObservedAtMs] = useState(() => initialProductsCache?.sourceObservedAtMs)
+  const sourceEvidenceRef = useRef({ sourceFreshness: initialProductsCache?.sourceFreshness || null,
+    sourceObservedAtMs: initialProductsCache?.sourceObservedAtMs, staleAll: initialProductsCache?.staleAll || null })
+  const [sourceNowMs, setSourceNowMs] = useState(Date.now)
+  useEffect(() => {
+    const tick = () => setSourceNowMs(Date.now())
+    const clock = window.setInterval(tick, 30000)
+    document.addEventListener('visibilitychange', tick)
+    return () => { window.clearInterval(clock); document.removeEventListener('visibilitychange', tick) }
+  }, [])
   // v1.24 UX-STALE-01: all-3-sources-stale signal from /api/products.
   // When present, client renders prominent banner + per-card stale badges
   // instead of the v1.22 phantom-strip empty-grid state.
@@ -474,7 +521,7 @@ function App() {
       .then(data => {
         if (data.products && Array.isArray(data.products)) {
           const normalizedProducts = normalizeProductsPayload(data.products)
-          const freshnessSignature = JSON.stringify(data.sourceFreshness || {})
+          const freshnessSignature = JSON.stringify([data.sourceFreshness || {}, data.staleAll || null])
           if (
             isAutoRefresh &&
             data.updatedAt === updatedAtRef.current &&
@@ -484,17 +531,22 @@ function App() {
             (data.greenEmptyReason ?? null) === greenEmptyReason
           ) return
 
+          const observedAtMs = Date.now()
+          const nextEvidence = mergeSourceEvidence(sourceEvidenceRef.current, data, observedAtMs)
+          sourceEvidenceRef.current = nextEvidence
+          setSourceObservedAtMs(nextEvidence.sourceObservedAtMs)
+          setSourceFreshness(nextEvidence.sourceFreshness)
+          setStaleAll(nextEvidence.staleAll)
+          setSourceNowMs(observedAtMs)
           setProducts(normalizedProducts)
           setUpdatedAt(data.updatedAt)
           updatedAtRef.current = data.updatedAt
           freshnessSignatureRef.current = freshnessSignature
-          if (data.greenLiveCount !== undefined) setGreenLiveCount(data.greenLiveCount)
-          if (data.greenCountMismatch !== undefined) setGreenCountMismatch(data.greenCountMismatch)
+          setGreenLiveCount(data.greenLiveCount ?? null)
+          setGreenCountMismatch(data.greenCountMismatch ?? null)
           setDataStale(!!data.dataStale)
           setGreenMissing(!!data.greenMissing)
           setGreenEmptyReason(data.greenEmptyReason ?? null)
-          setSourceFreshness(data.sourceFreshness || null)
-          setStaleAll(data.staleAll || null)
           // v1.26 Phase 85 UX-EMPTY-01: render differentiated copy when
           // the products list is empty. emptyReason from the backend
           // distinguishes fresh-deploy (scrapers haven't run yet) from
@@ -506,7 +558,7 @@ function App() {
             if (reason === 'fresh_deploy') {
               setError('🚀 Сборщик данных запускается. Подождите 3–5 минут — обычно скидки появляются к этому времени.')
             } else if (reason === 'all_stale') {
-              setError('⚠️ Не удалось получить свежие данные. Идёт восстановление — попробуйте через минуту.')
+              setError(null) // Per-source hidden notices explain this state.
             } else if (reason === 'genuinely_empty') {
               setError('📦 Сейчас нет активных акций. Загляните позже.')
             } else {
@@ -523,8 +575,7 @@ function App() {
             dataStale: !!data.dataStale,
             greenMissing: !!data.greenMissing,
             greenEmptyReason: data.greenEmptyReason ?? null,
-            sourceFreshness: data.sourceFreshness || null,
-            staleAll: data.staleAll || null,
+            ...sourceEvidenceRef.current,
           })
         } else if (Array.isArray(data) && data.length > 0) {
           setProducts(normalizeProductsPayload(data))
@@ -1316,10 +1367,24 @@ function App() {
     return () => clearInterval(interval)
   }, [categorizingRunning]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const enrichedProducts = useMemo(
-    () => mergeResolvedWeights(products, resolvedWeights),
-    [products, resolvedWeights],
+  // One current catalog for every list, count, filter, favorite and drawer.
+  // Keep the raw snapshot and favorite ids intact for automatic recovery.
+  const staleTypes = useMemo(
+    () => getStaleTypes(sourceFreshness, { nowMs: sourceNowMs, observedAtMs: sourceObservedAtMs, staleAll }),
+    [sourceFreshness, sourceNowMs, sourceObservedAtMs, staleAll],
   )
+  const visibleCatalog = useMemo(() => visibleCatalogProducts(products, staleTypes), [products, staleTypes])
+  const staleCurrentIds = useMemo(() => new Set(products.filter(p => staleTypes.has(String(p.type || '').toLowerCase())).map(p => String(p.id))), [products, staleTypes])
+  const enrichedProducts = useMemo(
+    () => mergeResolvedWeights(visibleCatalog, resolvedWeights),
+    [visibleCatalog, resolvedWeights],
+  )
+  const activeProduct = selectedProduct
+    ? enrichedProducts.find(p => p.type === selectedProduct.type && String(p.id) === String(selectedProduct.id))
+    : null
+  useEffect(() => {
+    if (selectedProduct && !activeProduct) setSelectedProduct(null)
+  }, [selectedProduct, activeProduct])
 
   // Apply both category and type filters + sorting (memoized for performance)
   const filteredProducts = useMemo(() => {
@@ -1554,49 +1619,6 @@ function App() {
   const countGreen = enrichedProducts.filter(p => p.type === 'green').length
   const countRed = enrichedProducts.filter(p => p.type === 'red').length
   const countYellow = enrichedProducts.filter(p => p.type === 'yellow').length
-  const staleColorLabels = useMemo(() => {
-    if (!sourceFreshness) return []
-    const labels = {
-      green: 'зелёные',
-      red: 'красные',
-      yellow: 'жёлтые',
-    }
-    return Object.entries(sourceFreshness)
-      .filter(([, info]) => info?.isStale)
-      .map(([color, info]) => {
-        const base = labels[color] || color
-        // v1.22 UX-COPY-01: surface per-source age inline so the banner
-        // is self-explanatory (e.g. "зелёные (30 мин.)") and no longer
-        // contradicts the merged-payload `Обновлено` header.
-        if (info?.status === 'missing') {
-          return `${base} (нет файла)`
-        }
-        if (typeof info?.ageMinutes === 'number') {
-          // v1.27: use Math.ceil instead of Math.round so the displayed
-          // integer always matches the threshold semantic. Backend's
-          // is_stale check is strict (age > threshold), so e.g. 5.4 min
-          // is stale at threshold 5 but Math.round(5.4) = 5 — user
-          // sees "5 мин" with the banner active and (rightly) thinks
-          // "5 min should be fine, why am I seeing this?". Math.ceil(5.4)
-          // = 6, which honestly reflects "this is past the 5-min limit".
-          return `${base} (${Math.ceil(info.ageMinutes)} мин.)`
-        }
-        return base
-      })
-  }, [sourceFreshness])
-
-  // v1.24 UX-STALE-01: set of sale-type names whose source is currently
-  // stale. Used to render the per-card ⏳ badge so users know which
-  // products they're seeing are from a cached snapshot.
-  const staleTypes = useMemo(() => {
-    if (!sourceFreshness) return new Set()
-    const s = new Set()
-    for (const [color, info] of Object.entries(sourceFreshness)) {
-      if (info?.isStale) s.add(color)
-    }
-    return s
-  }, [sourceFreshness])
-
   // Dynamic header based on active filters
   const activeTypes = Object.entries(typeFilters).filter(([, active]) => active).map(([type]) => type)
   let headerTitle = 'Все акции ВкусВилл'
@@ -1680,6 +1702,8 @@ function App() {
         <Suspense fallback={<div className="suspense-fallback">Загружаем…</div>}>
           <HistoryDetail
             productId={historyDetailId}
+            staleTypes={staleTypes}
+            staleCurrentIds={staleCurrentIds}
             onBack={() => {
               setCurrentPage('history')
               setHistoryDetailId(null)
@@ -1703,6 +1727,8 @@ function App() {
               setCurrentPage('history-detail')
             }}
             favorites={favorites}
+            staleTypes={staleTypes}
+            staleCurrentIds={staleCurrentIds}
             onToggleFavorite={handleToggleFavorite}
             userId={userId}
           />
@@ -1894,7 +1920,10 @@ function App() {
         <StaleBanner
           dataStale={dataStale}
           staleAll={staleAll}
-          staleColorLabels={staleColorLabels}
+          sourceFreshness={sourceFreshness}
+          staleTypes={staleTypes}
+          observedAtMs={sourceObservedAtMs}
+          nowMs={sourceNowMs}
         />
 
         {/* Green products missing notice.
@@ -1906,7 +1935,7 @@ function App() {
             sends greenEmptyReason, so word each case for what it actually is:
             source_empty → normal, informational; anything else → a real
             problem worth surfacing as a warning. */}
-        {greenMissing && (
+        {greenMissing && !staleTypes.has('green') && (
           <div
             className={
               greenEmptyReason === 'source_empty'
@@ -1921,7 +1950,7 @@ function App() {
         )}
 
         {/* Client-side time check — if data is older than 15 min */}
-        {!dataStale && updatedAt && (Date.now() - new Date(updatedAt).getTime() > 15 * 60 * 1000) && (
+        {!dataStale && staleTypes.size === 0 && updatedAt && (Date.now() - new Date(updatedAt).getTime() > 15 * 60 * 1000) && (
           <div className="stale-info-bar">
             Обновлено {Math.round((Date.now() - new Date(updatedAt).getTime()) / 60000)} мин. назад
           </div>
@@ -1929,7 +1958,7 @@ function App() {
 
         {/* Counter/list drift — the API found more green items than the grid holds
             right now (a scrape landed between merge and request). Short-lived. */}
-        {greenCountMismatch !== null && greenCountMismatch > 0 && (
+        {!staleTypes.has('green') && greenCountMismatch !== null && greenCountMismatch > 0 && (
           <div className="mt-3 px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-center anim-scale">
             <div className="text-xs opacity-80">
               Обновляем зелёные: счётчик {greenLiveCount}, в списке {countGreen}. Данные догоняют.
@@ -1941,7 +1970,7 @@ function App() {
             greenLiveCount = total green items on VkusVill page (~150-200)
             countGreen = our curated subset (filters by IS_GREEN, availability, etc.)
             Normal ratio is 10-30%. Warn only if we have <10% OR zero when live has items. */}
-        {greenLiveCount !== null && greenLiveCount > 0 && countGreen > 0 &&
+        {!staleTypes.has('green') && greenLiveCount !== null && greenLiveCount > 0 && countGreen > 0 &&
          (countGreen / greenLiveCount) < 0.05 && (
           <div
             className="mt-3 px-4 py-2 rounded-xl bg-red-500/20 border border-red-500/50 text-red-400 text-center anim-scale"
@@ -2242,7 +2271,8 @@ function App() {
             </div>
           )}
 
-        {filteredProducts.length === 0 && !loading && !error && (
+        {filteredProducts.length === 0 && !loading && !error &&
+          !(staleTypes.size > 0 && (enrichedProducts.length === 0 || (activeTypes.length > 0 && activeTypes.every(type => staleTypes.has(type))))) && (
           <div
             className="text-center py-8 opacity-60 anim-fade anim-delay-3 u-grid-row-full"
           >
@@ -2261,14 +2291,14 @@ function App() {
       />
 
       {/* Product Detail Drawer */}
-      {selectedProduct && (
+      {activeProduct && (
         <ProductDetail
-          product={selectedProduct}
+          product={activeProduct}
           onClose={() => setSelectedProduct(null)}
           onAddToCart={handleAddToCart}
-          cartState={cartStates[selectedProduct.id] || null}
-          cartItem={cartItemsById[String(selectedProduct.id)] || null}
-          isCartBusy={cartBusyIds.has(String(selectedProduct.id))}
+          cartState={cartStates[activeProduct.id] || null}
+          cartItem={cartItemsById[String(activeProduct.id)] || null}
+          isCartBusy={cartBusyIds.has(String(activeProduct.id))}
           onSetCartQuantity={handleSetCartQuantity}
         />
       )}
