@@ -1243,7 +1243,9 @@ def _run_merge_and_notifier():
     merge_code = run_script("scrape_merge.py", "MERGE")
     merge_status = "OK (data updated)" if merge_code == 0 else f"ERROR (exit {merge_code})"
 
-    log("Running favorite notifications...")
+    if merge_code != 0:
+        return merge_status, "SKIPPED (merge failed)"
+    log("Running legacy admin notifications (favorites are handled by outbox)...")
     notifier_code = run_script(os.path.join("backend", "notifier.py"), "NOTIF")
     notifier_status = "OK (notifications run)" if notifier_code == 0 else f"ERROR (exit {notifier_code})"
     return merge_status, notifier_status

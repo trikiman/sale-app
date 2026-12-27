@@ -240,6 +240,7 @@ function App() {
   const [categorizingStatus, setCategorizingStatus] = useState(null)
   const [currentPage, setCurrentPage] = useState('main') // 'main' | 'history' | 'history-detail'
   const [historyDetailId, setHistoryDetailId] = useState(null)
+  const historyState = useRef(null)
   const [visibleCount, setVisibleCount] = useState(CARDS_PER_PAGE)
   const loadMoreRef = useRef(null)
 
@@ -397,11 +398,13 @@ function App() {
       .catch(err => console.warn('Failed to check auth status:', err))
   }, [userId])
 
-  const [favBusy, setFavBusy] = useState(new Set())
+  const favBusy = useRef(new Set())
+  const categoryFavBusy = useRef(new Set())
   const handleToggleFavorite = useCallback(async (product) => {
     // Debounce: skip if already in-flight for this product
-    if (favBusy.has(product.id)) return
-    setFavBusy(s => { const n = new Set(s); n.add(product.id); return n })
+    const pendingKey = String(userId) + ":" + String(product.id)
+    if (favBusy.current.has(pendingKey)) return
+    favBusy.current.add(pendingKey)
     // Store original state for potential rollback
     const wasInFavorites = favorites.has(product.id)
     // Optimistic update using functional state to avoid race conditions
@@ -422,7 +425,7 @@ function App() {
           method: 'DELETE',
           headers: getAuthHeaders(userId)
         })
-        if (!res.ok && res.status !== 404) throw new Error('API failed')
+        if (!res.ok) throw new Error('API failed')
       } else {
         // Add
         const res = await fetch(`/api/favorites/${userId}`, {
@@ -433,10 +436,14 @@ function App() {
           },
           body: JSON.stringify({
             product_id: product.id,
-            product_name: product.name
+            product_name: product.name,
+            is_favorite: true
           })
         })
-        if (!res.ok && res.status !== 404) throw new Error('API failed')
+        if (!res.ok) throw new Error('API failed')
+        const result = await res.json()
+        if (typeof result.is_favorite !== 'boolean') throw new Error('Invalid favorite state')
+        setFavorites(prev => { const next = new Set(prev); if (result.is_favorite) next.add(product.id); else next.delete(product.id); return next })
       }
     } catch (err) {
       console.warn('API request failed, reverting state:', err)
@@ -451,9 +458,9 @@ function App() {
         return next
       })
     } finally {
-      setFavBusy(s => { const n = new Set(s); n.delete(product.id); return n })
+      favBusy.current.delete(pendingKey)
     }
-  }, [favBusy, favorites, userId])
+  }, [favorites, userId])
 
   // Reusable product loader (used for initial load + auto-refresh)
   const loadProducts = (isAutoRefresh = false) => {
@@ -1187,6 +1194,9 @@ function App() {
 
   // v1.7: Toggle group/subgroup category favorite
   const handleToggleCategoryFavorite = useCallback(async (categoryKey, categoryName) => {
+    const pendingKey = String(userId) + ":" + categoryKey
+    if (categoryFavBusy.current.has(pendingKey)) return
+    categoryFavBusy.current.add(pendingKey)
     const wasFav = favoriteCategories.has(categoryKey)
     // Optimistic update
     setFavoriteCategories(prev => {
@@ -1199,9 +1209,12 @@ function App() {
       const res = await fetch(`/api/favorites/${userId}/categories`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders(userId) },
-        body: JSON.stringify({ category_key: categoryKey, category_name: categoryName })
+        body: JSON.stringify({ category_key: categoryKey, category_name: categoryName, is_favorite: !wasFav })
       })
       if (!res.ok) throw new Error('API failed')
+      const result = await res.json()
+      if (typeof result.is_favorite !== 'boolean') throw new Error('Invalid favorite state')
+      setFavoriteCategories(prev => { const next = new Set(prev); if (result.is_favorite) next.add(categoryKey); else next.delete(categoryKey); return next })
     } catch {
       // Rollback on error
       setFavoriteCategories(prev => {
@@ -1210,7 +1223,7 @@ function App() {
         else next.delete(categoryKey)
         return next
       })
-    }
+    } finally { categoryFavBusy.current.delete(pendingKey) }
   }, [favoriteCategories, userId])
 
   const triggerCategoryScraper = () => {
@@ -1683,7 +1696,8 @@ function App() {
       <div className="app-container" data-theme={theme}>
         <Suspense fallback={<div className="suspense-fallback">Загружаем…</div>}>
           <HistoryPage
-            onBack={() => setCurrentPage('main')}
+            onBack={() => { historyState.current = null; setCurrentPage('main') }}
+            historyState={historyState}
             onOpenDetail={(productId) => {
               setHistoryDetailId(productId)
               setCurrentPage('history-detail')

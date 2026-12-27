@@ -154,6 +154,8 @@ _DETAIL_MAX_RETRIES = 3
 import sys as _sys
 if BASE_PROJECT_DIR not in _sys.path:
     _sys.path.insert(0, BASE_PROJECT_DIR)
+from backend.favorite_outbox_worker import install as _install_favorite_outbox
+_install_favorite_outbox(app, db.db_path)
 from proxy_manager import ProxyManager
 _proxy_manager = ProxyManager(log_func=lambda msg: logger.info(f"[PROXY] {msg}"))
 
@@ -488,7 +490,7 @@ def _validate_user_header(request: Request, expected_user_id: str):
             raise HTTPException(status_code=500, detail="Server auth not configured")
         user = validate_telegram_init_data(init_data, TELEGRAM_TOKEN)
         if user and str(user.get("id", "")) == str(expected_user_id):
-            return  # Valid Telegram user, authorized
+            return True  # Valid Telegram user, authorized
         # initData provided but invalid or user mismatch
         raise HTTPException(status_code=403, detail="Invalid Telegram authorization")
 
@@ -496,6 +498,18 @@ def _validate_user_header(request: Request, expected_user_id: str):
     header_uid = request.headers.get("x-telegram-user-id", "")
     if not header_uid or str(header_uid) != str(expected_user_id):
         raise HTTPException(status_code=403, detail="User ID mismatch")
+
+    return False  # Header-only compatibility is not push authority
+
+def _favorite_push_allowed(user_id: str, verified: bool) -> bool:
+    """Fail closed: only a verified recipient and trusted runtime policy."""
+    if verified is not True or not user_id.isascii() or not user_id.isdigit() or int(user_id) <= 0:
+        return False
+    try:
+        policy = getattr(app.state, 'favorite_push_policy', None)
+        return callable(policy) and policy(int(user_id)) is True
+    except Exception:
+        return False
 
 
 # ─── Pydantic Models ──────────────────────────────────────────────────────────
@@ -561,6 +575,8 @@ class ProductsResponse(BaseModel):
 class FavoriteRequest(BaseModel):
     product_id: str
     product_name: str
+
+    is_favorite: Optional[bool] = None
 
 
 class FavoriteResponse(BaseModel):
@@ -1283,7 +1299,12 @@ def _load_current_sale_types() -> dict[str, str]:
     except (OSError, json.JSONDecodeError):
         return {}
     out: dict[str, str] = {}
-    for product in data.get("products", []) or []:
+    products = data.get("products", []) if isinstance(data, dict) else []
+    if not isinstance(products, list):
+        return out
+    for product in products:
+        if not isinstance(product, dict):
+            continue
         pid = product.get("id")
         ptype = product.get("type")
         if pid is None or not isinstance(ptype, str):
@@ -1919,25 +1940,19 @@ def get_favorites(user_id: str, request: Request):
 
 @app.post("/api/favorites/{user_id}", response_model=FavoriteResponse)
 def toggle_favorite(user_id: str, request: FavoriteRequest, raw_request: Request):
-    _validate_user_header(raw_request, user_id)
-    # Only upsert for numeric Telegram IDs, not guest string IDs
-    if user_id.isdigit():
-        db.upsert_user(int(user_id))
-    favorites = db.get_user_favorite_products(user_id)
-    is_favorited = any(f.product_id == request.product_id for f in favorites)
-    if is_favorited:
-        db.remove_favorite_product(user_id, request.product_id)
-        return FavoriteResponse(product_id=request.product_id, product_name=request.product_name, is_favorite=False)
-    else:
-        db.add_favorite_product(user_id, request.product_id, request.product_name)
-        return FavoriteResponse(product_id=request.product_id, product_name=request.product_name, is_favorite=True)
+    verified = _validate_user_header(raw_request, user_id)
+    enabled = _favorite_push_allowed(user_id, verified)
+    state, _ = db.mutate_favorite(user_id, 'product', request.product_id, request.product_name,
+                                  request.is_favorite, authorized=verified is True, enabled=enabled,
+                                  observed_at_ns=_time.monotonic_ns())
+    return FavoriteResponse(product_id=request.product_id, product_name=request.product_name, is_favorite=state)
 
 
 @app.delete("/api/favorites/{user_id}/{product_id}")
 def remove_favorite(user_id: str, product_id: str, request: Request):
     _validate_user_header(request, user_id)
-    success = db.remove_favorite_product(user_id, product_id)
-    return {"success": success, "product_id": product_id}
+    _, changed = db.mutate_favorite(user_id, 'product', product_id, '', False)
+    return {"success": changed, "product_id": product_id}
 
 
 # ── Category (Group/Subgroup) Favorites (v1.7 FAV-03/FAV-04) ─────
@@ -1954,27 +1969,21 @@ def get_favorite_categories(user_id: str, request: Request):
 
 
 @app.post("/api/favorites/{user_id}/categories")
-def toggle_favorite_category(user_id: str, raw_request: Request, category_key: str = Body(...), category_name: str = Body(...)):
-    """Toggle a group/subgroup favorite. category_key format: 'group:X' or 'subgroup:X/Y'."""
-    _validate_user_header(raw_request, user_id)
-    if user_id.isdigit():
-        db.upsert_user(int(user_id))
-    favs = db.get_user_favorite_categories(user_id)
-    is_favorited = any(f.category_key == category_key for f in favs)
-    if is_favorited:
-        db.remove_favorite_category(user_id, category_key)
-        return {"category_key": category_key, "category_name": category_name, "is_favorite": False}
-    else:
-        db.add_favorite_category(user_id, category_key, category_name)
-        return {"category_key": category_key, "category_name": category_name, "is_favorite": True}
+def toggle_favorite_category(user_id: str, raw_request: Request, category_key: str = Body(...), category_name: str = Body(...), is_favorite: Optional[bool] = Body(None)):
+    """Toggle or set a group/subgroup favorite. category_key: group:X or subgroup:X/Y."""
+    verified = _validate_user_header(raw_request, user_id)
+    enabled = _favorite_push_allowed(user_id, verified)
+    state, _ = db.mutate_favorite(user_id, 'category', category_key, category_name,
+                                  is_favorite, authorized=verified is True, enabled=enabled,
+                                  observed_at_ns=_time.monotonic_ns())
+    return {"category_key": category_key, "category_name": category_name, "is_favorite": state}
 
 
 @app.delete("/api/favorites/{user_id}/categories/{category_key:path}")
 def remove_favorite_category(user_id: str, category_key: str, request: Request):
-    """Remove a category favorite."""
     _validate_user_header(request, user_id)
-    success = db.remove_favorite_category(user_id, category_key)
-    return {"success": success, "category_key": category_key}
+    _, changed = db.mutate_favorite(user_id, 'category', category_key, '', False)
+    return {"success": changed, "category_key": category_key}
 
 
 # ── Telegram Account Linking ──────────────────────────────────────
@@ -5107,25 +5116,29 @@ def _history_token_stem(token: str) -> str:
     return token[:-1]
 
 
+def _history_like_pattern(value):
+    return "%" + value.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+
 def _build_history_search_condition(search_norm: str):
     field_expr = "py_casefold(REPLACE(pc.name, char(160), ' '))"
-    params = [f"%{search_norm.casefold()}%"]
-    clauses = [f"{field_expr} LIKE ?"]
+    params = [_history_like_pattern(search_norm.casefold())]
+    clauses = [f"{field_expr} LIKE ? ESCAPE '!'"]
 
     tokens = _tokenize_history_search(search_norm)
     if len(tokens) > 1:
         token_clauses = []
         for token in tokens:
-            token_clauses.append(f"{field_expr} LIKE ?")
-            params.append(f"%{token}%")
+            token_clauses.append(f"{field_expr} LIKE ? ESCAPE '!'")
+            params.append(_history_like_pattern(token))
         clauses.append(f"({' AND '.join(token_clauses)})")
 
         stemmed = [_history_token_stem(token) for token in tokens]
         if stemmed != tokens and all(len(token) >= 4 for token in stemmed):
             stem_clauses = []
             for token in stemmed:
-                stem_clauses.append(f"{field_expr} LIKE ?")
-                params.append(f"%{token}%")
+                stem_clauses.append(f"{field_expr} LIKE ? ESCAPE '!'")
+                params.append(_history_like_pattern(token))
             clauses.append(f"({' AND '.join(stem_clauses)})")
 
     return f"({' OR '.join(clauses)})", params
@@ -5141,8 +5154,8 @@ def _apply_history_filters(conditions, params, category, group, subgroup, filter
         params.append(group)
 
     if subgroup:
-        conditions.append("pc.subgroup = ?")
-        params.append(subgroup)
+        conditions.append("history_subgroup(pc.subgroup) = ?")
+        params.append(_sanitize_subgroup_label(subgroup))
 
     if filter_val and filter_val != 'all':
         filter_types = [f.strip() for f in filter_val.split(',') if f.strip() in ('green', 'red', 'yellow')]
@@ -5188,8 +5201,8 @@ def _fuzzy_search_fallback(search_norm: str, category, group, subgroup, filter_v
     like_clauses = []
     params = []
     for variant in variants:
-        like_clauses.append("py_casefold(REPLACE(pc.name, char(160), ' ')) LIKE ?")
-        params.append(f"%{variant}%")
+        like_clauses.append("py_casefold(REPLACE(pc.name, char(160), ' ')) LIKE ? ESCAPE '!'")
+        params.append(_history_like_pattern(variant))
     
     search_condition = f"({' OR '.join(like_clauses)})"
     conditions = [search_condition]
@@ -5216,10 +5229,12 @@ def history_get_products(
 ):
     """Paginated list of all products with sale history and predictions."""
     import sqlite3 as _sqlite3
+    conn = conn2 = conn3 = None
     try:
         conn = _sqlite3.connect(db.db_path, timeout=10)
         conn.row_factory = _sqlite3.Row
         conn.create_function("py_casefold", 1, _sqlite_casefold)
+        conn.create_function("history_subgroup", 1, _sanitize_subgroup_label)
         c = conn.cursor()
 
         # Build query
@@ -5251,9 +5266,10 @@ def history_get_products(
             "alphabetical": "pc.name ASC",
             "predicted_soonest": "pc.last_sale_at DESC NULLS LAST",
         }
-        order = order_map.get(sort, "pc.last_sale_at DESC NULLS LAST")
+        order = order_map.get(sort, "pc.last_sale_at DESC NULLS LAST") + ", pc.product_id ASC"
 
-        # Count total
+        # Match total/page in a single short read snapshot.
+        conn.execute("BEGIN")
         c.execute(f"SELECT COUNT(*) FROM product_catalog pc {where}", params)
         total = c.fetchone()[0]
 
@@ -5406,7 +5422,11 @@ def history_get_products(
                 groups_dict[gname] = {"name": gname, "count": 0, "subgroups": []}
             groups_dict[gname]["count"] += cnt
             if sg:
-                groups_dict[gname]["subgroups"].append({"name": sg, "count": cnt})
+                existing = next((x for x in groups_dict[gname]["subgroups"] if x["name"] == sg), None)
+                if existing is None:
+                    groups_dict[gname]["subgroups"].append({"name": sg, "count": cnt})
+                else:
+                    existing["count"] += cnt
         groups = sorted(groups_dict.values(), key=lambda x: x["count"], reverse=True)
         conn2.close()
 
@@ -5422,8 +5442,12 @@ def history_get_products(
             "groups": groups,
         }
     except Exception as e:
-        logger.error(f"History products error: {e}")
-        return {"products": [], "total": 0, "page": 1, "pages": 0, "per_page": per_page, "categories": []}
+        logger.error("History products error: %s", type(e).__name__)
+        raise HTTPException(status_code=503 if isinstance(e, _sqlite3.OperationalError) else 500, detail="History unavailable") from None
+    finally:
+        for connection in (conn, conn2, conn3):
+            if connection is not None:
+                connection.close()
 
 
 @app.get("/api/groups")
@@ -5436,8 +5460,9 @@ def get_groups(request: Request):
     - ?scope=history: only groups with any recorded sale history
     - ?scope=all: full catalog
     """
+    import sqlite3 as _sqlite3
+    conn = None
     try:
-        import sqlite3 as _sqlite3
         scope = request.query_params.get("scope", "all")
         conn = _sqlite3.connect(db.db_path, timeout=10)
         conn.row_factory = _sqlite3.Row
@@ -5487,13 +5512,20 @@ def get_groups(request: Request):
                 groups_dict[gname] = {"name": gname, "count": 0, "subgroups": []}
             groups_dict[gname]["count"] += cnt
             if sg:
-                groups_dict[gname]["subgroups"].append({"name": sg, "count": cnt})
+                existing = next((x for x in groups_dict[gname]["subgroups"] if x["name"] == sg), None)
+                if existing is None:
+                    groups_dict[gname]["subgroups"].append({"name": sg, "count": cnt})
+                else:
+                    existing["count"] += cnt
 
         groups = sorted(groups_dict.values(), key=lambda x: x["count"], reverse=True)
         return {"groups": groups}
     except Exception as e:
-        logger.error(f"Groups endpoint error: {e}")
-        return {"groups": []}
+        logger.error("Groups endpoint error: %s", type(e).__name__)
+        raise HTTPException(status_code=503 if isinstance(e, _sqlite3.OperationalError) else 500, detail="Groups unavailable") from None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/history/product/{product_id}")
@@ -5502,10 +5534,14 @@ def history_get_product_detail(product_id: str):
     try:
         from backend.prediction import get_product_history_detail
         detail = get_product_history_detail(product_id)
+        if not detail.get("product"):
+            raise HTTPException(status_code=404, detail="Product not found")
         return detail
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"History detail error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("History detail error: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="History detail unavailable") from None
 
 
 # ─── Bug Reports (v1.16) ──────────────────────────────────────────────────────

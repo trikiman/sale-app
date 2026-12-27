@@ -255,14 +255,9 @@ class Database:
             return False  # Already exists
     
     def remove_favorite_category(self, user_id: int, category_key: str) -> bool:
-        """Remove a favorite category"""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                DELETE FROM favorite_categories 
-                WHERE user_id = ? AND category_key = ?
-            """, (user_id, category_key))
-            return cursor.rowcount > 0
+        """Remove a favorite and revoke its verified push subscription atomically."""
+        _, changed = self.mutate_favorite(user_id, 'category', category_key, '', False)
+        return changed
     
     def get_user_favorite_categories(self, user_id: int) -> List[FavoriteCategory]:
         """Get all favorite categories for a user"""
@@ -292,14 +287,9 @@ class Database:
             return False  # Already exists
     
     def remove_favorite_product(self, user_id: int, product_id: str) -> bool:
-        """Remove a favorite product"""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                DELETE FROM favorite_products 
-                WHERE user_id = ? AND product_id = ?
-            """, (user_id, product_id))
-            return cursor.rowcount > 0
+        """Remove a favorite and revoke its verified push subscription atomically."""
+        _, changed = self.mutate_favorite(user_id, 'product', product_id, '', False)
+        return changed
     
     def get_user_favorite_products(self, user_id: int) -> List[FavoriteProduct]:
         """Get all favorite products for a user"""
@@ -309,6 +299,45 @@ class Database:
                 SELECT * FROM favorite_products WHERE user_id = ?
             """, (user_id,))
             return [FavoriteProduct.from_row(tuple(row)) for row in cursor.fetchall()]
+
+    def mutate_favorite(self, user_id, kind: str, key: str, name: str,
+                        desired: Optional[bool] = None, *, authorized: bool = False,
+                        enabled: bool = False, observed_at_ns: int = 0):
+        """One transaction for desired favorite state and trusted subscription intent.
+        Legacy desired=None toggles; repeated explicit desired is idempotent.
+        The outbox layer must not perform transport or open another transaction.
+        """
+        from backend.favorite_outbox import init_schema, enqueue_for_favorite, remove_favorite_subscription, push_enabled
+        tables = {
+            'product': ('favorite_products', 'product_id', 'product_name'),
+            'category': ('favorite_categories', 'category_key', 'category_name'),
+        }
+        if kind not in tables or desired not in (True, False, None):
+            raise ValueError('invalid favorite mutation')
+        table, key_column, name_column = tables[kind]
+        numeric = isinstance(user_id, int) or (isinstance(user_id, str) and user_id.isascii() and user_id.isdigit())
+        recipient = int(user_id) if numeric and int(user_id) > 0 else None
+        init_schema(self.db_path)
+        with self.get_connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            present = conn.execute(f'SELECT 1 FROM {table} WHERE user_id = ? AND {key_column} = ?',
+                                   (user_id, key)).fetchone() is not None
+            wanted = (not present) if desired is None else desired
+            if wanted and not present:
+                if recipient is not None:
+                    conn.execute('INSERT OR IGNORE INTO users (telegram_id, created_at) VALUES (?, ?)',
+                                 (recipient, datetime.now(timezone.utc).isoformat()))
+                conn.execute(f'INSERT INTO {table} (user_id, {key_column}, {name_column}, added_at) VALUES (?, ?, ?, ?)',
+                             (user_id, key, name, datetime.now(timezone.utc).isoformat()))
+                if recipient is not None and authorized is True and enabled is True and push_enabled():
+                    enqueue_for_favorite(conn, recipient_id=recipient, kind=kind, key=key,
+                                         observed_at_ns=observed_at_ns, authorization=True, enabled=True)
+            elif not wanted:
+                if present:
+                    conn.execute(f'DELETE FROM {table} WHERE user_id = ? AND {key_column} = ?', (user_id, key))
+                if recipient is not None:
+                    remove_favorite_subscription(conn, recipient, kind, key)
+            return wanted, wanted != present
 
     def get_product_catalog_metadata(self, product_ids: List[str]) -> dict[str, dict]:
         """Get product catalog metadata for a batch of product IDs.

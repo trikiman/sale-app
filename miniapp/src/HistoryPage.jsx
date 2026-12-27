@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo, memo } from 'react'
 
 import { getAuthHeaders } from './api'
+import { formatSaleWindow } from './saleWindow'
 import { getHistorySearchState } from './historySearchState'
 
 const API_BASE = '/api'
@@ -31,10 +32,11 @@ const DAY_LABELS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 
 // 7-day mini timeline bar
 function MiniTimeline({ dayPattern, saleType }) {
+  if (!dayPattern || !Object.keys(dayPattern).length) return null
   const color = TYPE_COLORS[saleType] || TYPE_COLORS.green
   return (
     <div className="hcard-timeline">
-      <div className="hcard-timeline-label">Последние 7 дней</div>
+      <div className="hcard-timeline-label">Частота по дням недели</div>
       <div className="hcard-timeline-row">
         {DAY_LABELS.map((day, i) => {
           const prob = dayPattern ? (dayPattern[String(i)] || 0) : 0
@@ -112,7 +114,7 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
         {hasSales && product.avg_discount_pct > 0 && (
           // eslint-disable-next-line react/forbid-dom-props -- TODO(v1.27): badge color is dynamic per-type from TYPE_COLORS; refactor via data-type attr + CSS custom property
           <span className="hcard-type-badge" style={{ background: tc.badge }}>
-            {type === 'green' ? 'Green' : type === 'red' ? 'Red' : 'Yellow'} {Math.round(product.avg_discount_pct)}%
+            {type === 'green' ? 'Зелёные' : type === 'red' ? 'Красные' : 'Жёлтые'} {Math.round(product.avg_discount_pct)}%
           </span>
         )}
 
@@ -161,7 +163,7 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
             <div className="hcard-stats">
               <span>🔥 {product.total_sale_count}×</span>
               {product.avg_window_min > 0 && (
-                <span>⏱ {Math.round(product.avg_window_min)}м</span>
+                <span>⏱ {formatSaleWindow(product.avg_window_min)}</span>
               )}
             </div>
 
@@ -189,16 +191,25 @@ const HistoryCard = memo(function HistoryCard({ product, onClick, isFavorite, on
 }, (prev, next) =>
   prev.product === next.product &&
   prev.isFavorite === next.isFavorite &&
-  prev.searchActive === next.searchActive
+  prev.searchActive === next.searchActive &&
+  prev.onClick === next.onClick &&
+  prev.onToggleFavorite === next.onToggleFavorite
 )
 
 // Filter chips — type filters are multi-selectable, special filters are exclusive
+function productNoun(count) {
+  const last = count % 10, lastTwo = count % 100
+  if (lastTwo >= 11 && lastTwo <= 14) return 'товаров'
+  if (last === 1) return 'товар'
+  return last >= 2 && last <= 4 ? 'товара' : 'товаров'
+}
+
 const TYPE_FILTERS = ['green', 'red', 'yellow']
 const FILTERS = [
   { id: 'all', label: '🔍 Все', color: null },
-  { id: 'green', label: '🟢 Green', color: '#22c55e' },
-  { id: 'red', label: '🔴 Red', color: '#ef4444' },
-  { id: 'yellow', label: '🟡 Yellow', color: '#eab308' },
+  { id: 'green', label: '🟢 Зелёные', color: '#22c55e' },
+  { id: 'red', label: '🔴 Красные', color: '#ef4444' },
+  { id: 'yellow', label: '🟡 Жёлтые', color: '#eab308' },
   { id: 'favorites', label: '⭐ Избранное', color: '#f97316' },
   { id: 'predicted_soon', label: '🔮 Скоро', color: '#818cf8' },
 ]
@@ -209,27 +220,36 @@ const SORTS = [
   { id: 'alphabetical', label: 'А-Я' },
 ]
 
-export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(), onToggleFavorite, userId: _userId }) {
+export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(), onToggleFavorite, userId: _userId, historyState }) {
+  const restore = useRef(historyState?.current || null)
+  const restoring = useRef(Boolean(restore.current))
+  const [loadError, setLoadError] = useState(null)
+  const [retry, setRetry] = useState(0)
+  const generation = useRef(0)
+  const activeRequest = useRef(null)
+  const [loadedGroupScope, setLoadedGroupScope] = useState(null)
+  const [groupError, setGroupError] = useState(false)
+  const [groupRetry, setGroupRetry] = useState(0)
   const [products, setProducts] = useState([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [searchInput, setSearchInput] = useState('')
-  const [search, setSearch] = useState('')
+  const [searchInput, setSearchInput] = useState(restore.current?.searchInput || '')
+  const [search, setSearch] = useState(restore.current?.search || '')
   // Multi-select: Set of active type filters; empty = all. Special filters stored separately.
-  const [activeTypes, setActiveTypes] = useState(new Set())
-  const [specialFilter, setSpecialFilter] = useState(null) // 'favorites' | 'predicted_soon' | null
-  const [sort, setSort] = useState('last_seen')
+  const [activeTypes, setActiveTypes] = useState(new Set(restore.current?.activeTypes || []))
+  const [specialFilter, setSpecialFilter] = useState(restore.current?.specialFilter || null) // 'favorites' | 'predicted_soon' | null
+  const [sort, setSort] = useState(restore.current?.sort || 'last_seen')
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(0)
   const [total, setTotal] = useState(0)
   const searchTimeout = useRef(null)
-  const wasSearchActiveRef = useRef(false)
+  const wasSearchActiveRef = useRef(Boolean(restore.current?.search))
   const listRef = useRef(null)
 
   // v1.7: Group/subgroup drill-down
   const [allGroups, setAllGroups] = useState([]) // from /api/groups
-  const [selectedGroup, setSelectedGroup] = useState(null)
-  const [selectedSubgroup, setSelectedSubgroup] = useState(null)
+  const [selectedGroup, setSelectedGroup] = useState(restore.current?.selectedGroup || null)
+  const [selectedSubgroup, setSelectedSubgroup] = useState(restore.current?.selectedSubgroup || null)
 
   // Derived filter state for API
   const filterParam = specialFilter === 'predicted_soon'
@@ -281,63 +301,93 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
   }
 
   // Check if any filter is active (for reset button)
-  const hasActiveFilter = activeTypes.size > 0 || specialFilter !== null
+  const hasActiveFilter = activeTypes.size > 0 || specialFilter !== null || selectedGroup !== null || selectedSubgroup !== null
 
-  const fetchProducts = useCallback(async (pageNum = 1, append = false) => {
-    if (pageNum === 1) setLoading(true)
-    else setLoadingMore(true)
-
-    try {
-      const params = new URLSearchParams({
-        page: String(pageNum),
-        per_page: '50',
-        sort,
-      })
+  const fetchProducts = useCallback(async (pageNum, append, req, restorePage = 1) => {
+    if (!req || req !== activeRequest.current || req.pending || (append && pageNum <= (req.lastPage || 0))) return
+    req.pending = true
+    if (req.controller.signal.aborted) req.controller = new AbortController()
+    const deadline = Date.now() + 15000
+    if (append) setLoadingMore(true)
+    else { setLoading(true); setLoadError(null) }
+    const current = () => req === activeRequest.current
+    const loadPage = async n => {
+      let timer
+      try {
+        return await Promise.race([(async () => {
+      const params = new URLSearchParams({ page: String(n), per_page: '50', sort })
       if (search) params.set('search', search)
-      // Send server-side filter (not favorites — that's client-side)
-      if (filterParam) {
-        params.set('filter', filterParam)
-      }
-      // v1.7: group/subgroup server-side filter
+      if (filterParam) params.set('filter', filterParam)
       if (selectedGroup) params.set('group', selectedGroup)
       if (selectedSubgroup) params.set('subgroup', selectedSubgroup)
-
-      const res = await fetch(`${API_BASE}/history/products?${params}`, {
-        headers: getAuthHeaders(),
-      })
-      const data = await res.json()
-
-      if (append) {
-        setProducts(prev => [...prev, ...data.products])
-      } else {
-        setProducts(data.products || [])
-      }
-      setTotalPages(data.pages || 0)
-      setTotal(data.total || 0)
-      setPage(pageNum)
-    } catch (err) {
-      console.error('History fetch error:', err)
-    } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      const res = await fetch(`${API_BASE}/history/products?${params}`, { headers: getAuthHeaders(), signal: req.controller.signal })
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      const d = await res.json()
+      if (!Array.isArray(d?.products) || !Number.isInteger(d.total) || d.total < 0 ||
+          !Number.isInteger(d.pages) || d.pages < 0 || d.page !== n ||
+          d.products.some(p => !p || (typeof p.id !== 'string' && typeof p.id !== 'number'))) throw new Error('Unexpected history response')
+      return d
+        })(), new Promise((_, reject) => {
+          timer = setTimeout(() => { req.controller.abort(); reject(new Error('History request timed out')) }, Math.max(0, deadline - Date.now()))
+        })])
+      } finally { clearTimeout(timer) }
     }
-  }, [search, filterParam, sort, selectedGroup, selectedSubgroup])
-
+    try {
+      let d = await loadPage(pageNum), found = d.products, firstTotal = d.total, firstPages = d.pages
+      let last = pageNum
+      if (!current()) return
+      if (append && (req.total !== firstTotal || req.pages !== firstPages)) throw new Error("History changed during pagination")
+      const end = isClientFilter ? firstPages : Math.min(restorePage, firstPages)
+      // Favorites must be complete or explicitly fail; no silent first-page subset.
+      if (end > 400) throw new Error('History page safety limit')
+      for (let n = pageNum + 1; n <= end; n++) {
+        if (!current()) return
+        d = await loadPage(n)
+        if (!current()) return
+        if (d.total !== firstTotal || d.pages !== firstPages) throw new Error('History changed during pagination')
+        found = [...found, ...d.products]; last = n
+      }
+      if (!current()) return
+      const unique = values => [...new Map(values.map(p => [String(p.id), p])).values()]
+      if (isClientFilter && unique(found).length !== firstTotal) throw new Error('Incomplete favorite history')
+      setProducts(prev => unique(append ? [...prev, ...found] : found))
+      req.total = firstTotal; req.pages = firstPages
+      req.lastPage = last
+      setTotalPages(firstPages); setTotal(firstTotal); setPage(last); setLoadError(null)
+      if (restoring.current) {
+        restoring.current = false
+        const y = restore.current?.scrollY || 0
+        restore.current = null
+        requestAnimationFrame(() => { if (current()) window.scrollTo(0, y) })
+      }
+    } catch {
+      if (current()) { setLoadError({ append, pageNum }); if (!append) { setProducts([]); setTotal(0); setTotalPages(0) } }
+    } finally { req.pending = false; if (current()) { setLoading(false); setLoadingMore(false) } }
+  }, [search, filterParam, sort, selectedGroup, selectedSubgroup, isClientFilter])
   useEffect(() => {
-    fetchProducts(1, false)
-  }, [fetchProducts])
-
+    const req = { generation: ++generation.current, controller: new AbortController(), pending: false }
+    activeRequest.current = req; setPage(1); setTotalPages(0); setLoadingMore(false)
+    fetchProducts(1, false, req, restoring.current ? (restore.current?.page || 1) : 1)
+    return () => { req.controller.abort(); if (activeRequest.current === req) activeRequest.current = null }
+  }, [fetchProducts, retry])
+  useEffect(() => () => clearTimeout(searchTimeout.current), [])
   // Keep group chips aligned with the current history dataset.
   // When searching we expose the full catalog; otherwise show only groups with history.
   useEffect(() => {
-    fetch(`${API_BASE}/groups?scope=${groupsScope}`)
-      .then(r => r.json())
-      .then(data => setAllGroups(data.groups || []))
-      .catch(() => {})
-  }, [groupsScope])
+    const controller = new AbortController()
+    let alive = true
+    setGroupError(false)
+    const timer = setTimeout(() => controller.abort(), 15000)
+    fetch(`${API_BASE}/groups?scope=${groupsScope}`, { signal: controller.signal })
+      .then(r => { if (!r.ok) throw new Error('Groups unavailable'); return r.json() })
+      .then(data => { if (!Array.isArray(data?.groups)) throw new Error('Invalid groups'); if (alive) { setAllGroups(data.groups); setLoadedGroupScope(groupsScope) } })
+      .catch(() => { if (alive) setGroupError(true) })
+      .finally(() => clearTimeout(timer))
+    return () => { alive = false; clearTimeout(timer); controller.abort() }
+  }, [groupsScope, groupRetry])
 
   useEffect(() => {
-    if (!selectedGroup) return
+    if (!selectedGroup || loadedGroupScope !== groupsScope) return
     const groupExists = allGroups.some(g => g.name === selectedGroup)
     if (!groupExists) {
       setSelectedGroup(null)
@@ -350,16 +400,16 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
     if (!subgroupExists) {
       setSelectedSubgroup(null)
     }
-  }, [allGroups, selectedGroup, selectedSubgroup])
+  }, [allGroups, selectedGroup, selectedSubgroup, loadedGroupScope, groupsScope])
 
   // v1.7: Build group chips from allGroups
   const groupChips = useMemo(() => {
-    if (!allGroups.length) return []
+    if (loadedGroupScope !== groupsScope || !allGroups.length) return []
     return [
       { id: null, label: '🏷️ Все' },
       ...allGroups.map(g => ({ id: g.name, label: `${getCategoryEmoji(g.name)} ${g.name}` }))
     ]
-  }, [allGroups])
+  }, [allGroups, loadedGroupScope, groupsScope])
 
   // v1.7: Build subgroup chips for selected group
   const subgroupChips = useMemo(() => {
@@ -393,11 +443,11 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
 
   // Infinite scroll
   const handleScroll = useCallback(() => {
-    if (loadingMore || page >= totalPages) return
+    if (loading || loadingMore || loadError || isClientFilter || page >= totalPages) return
     if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 400) {
-      fetchProducts(page + 1, true)
+      fetchProducts(page + 1, true, activeRequest.current)
     }
-  }, [loadingMore, page, totalPages, fetchProducts])
+  }, [loading, loadingMore, loadError, isClientFilter, page, totalPages, fetchProducts])
 
   useEffect(() => {
     window.addEventListener('scroll', handleScroll, { passive: true })
@@ -405,19 +455,21 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
   }, [handleScroll])
 
   // Apply client-side favorites filter
+  const favoriteIds = useMemo(() => new Set([...favorites].map(String)), [favorites])
   const displayProducts = isClientFilter
-    ? products.filter(p => favorites.has(p.id))
+    ? products.filter(p => favoriteIds.has(String(p.id)))
     : products
 
+  const productCount = isClientFilter ? displayProducts.length : total
   return (
     <div className="history-page">
       {/* Header */}
       <div className="history-header">
         <div className="history-header-top">
           <button className="history-back-btn" onClick={onBack}>← Назад</button>
-          <h1 className="history-title">📊 Sale History</h1>
+          <h1 className="history-title">📊 История скидок</h1>
           <div className="history-total">
-            {total > 0 && <span>{total.toLocaleString()} товаров</span>}
+            {productCount > 0 && <span>{productCount.toLocaleString('ru-RU')} {productNoun(productCount)}</span>}
           </div>
         </div>
 
@@ -474,6 +526,7 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
           </div>
         </div>
 
+        {groupError && <p role="alert">Не удалось загрузить категории <button className="history-chip active" onClick={() => setGroupRetry(n => n + 1)}>Повторить</button></p>}
         {/* v1.7: Group/Subgroup chips */}
         {groupChips.length > 0 && (
           <div className="history-group-chips">
@@ -516,6 +569,8 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
               <div key={i} className="hcard-skeleton" />
             ))}
           </div>
+        ) : loadError && !loadError.append ? (
+          <div className="history-empty" role="alert">Не удалось загрузить историю <button className="history-chip active" onClick={() => setRetry(n => n + 1)}>Повторить</button></div>
         ) : displayProducts.length === 0 ? (
           <div className="history-empty">
             <div className="history-empty__icon">
@@ -523,13 +578,13 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
             </div>
             <div>
               {specialFilter === 'favorites'
-                ? 'Нет избранных товаров'
+                ? 'Нет избранных товаров в истории'
                 : 'Ничего не найдено'}
             </div>
             {(searchInput || hasActiveFilter) && (
               <button
                 className="history-chip active u-mt-3"
-                onClick={() => { clearSearch(); setActiveTypes(new Set()); setSpecialFilter(null) }}
+                onClick={() => { clearSearch(); setActiveTypes(new Set()); setSpecialFilter(null); setSelectedGroup(null); setSelectedSubgroup(null) }}
               >
                 Сбросить фильтры
               </button>
@@ -542,7 +597,10 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
                 <HistoryCard
                   key={p.id}
                   product={p}
-                  onClick={() => onOpenDetail(p.id)}
+                  onClick={() => {
+                    if (historyState) historyState.current = { searchInput, search, activeTypes: [...activeTypes], specialFilter, sort, selectedGroup, selectedSubgroup, page, scrollY: window.scrollY }
+                    onOpenDetail(p.id)
+                  }}
                   isFavorite={favorites.has(p.id)}
                   onToggleFavorite={onToggleFavorite}
                   searchActive={Boolean(search)}
@@ -550,13 +608,14 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
               ))}
             </div>
 
+            {loadError?.append && <div className="history-loading-more" role="alert">Не удалось загрузить следующую страницу <button className="history-chip active" onClick={() => fetchProducts(loadError.pageNum, true, activeRequest.current)}>Повторить</button></div>}
             {loadingMore && (
               <div className="history-loading-more">Загрузка...</div>
             )}
 
             {page >= totalPages && displayProducts.length > 0 && (
               <div className="history-end">
-                Показано {displayProducts.length} из {total}
+                Показано {displayProducts.length} из {isClientFilter ? displayProducts.length : total}
               </div>
             )}
           </>

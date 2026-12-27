@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import shutil
+import time
 from chrome_stealth import launch_stealth_browser
 
 from utils import normalize_category, parse_stock, clean_price, deduplicate_products, synthesize_discount, save_products_safe, check_vkusvill_available, normalize_stock_unit
@@ -271,6 +272,20 @@ async def scrape_yellow_prices_async():
                 return products;
             })()
         """)
+        observed_monotonic_ns = time.monotonic_ns()
+        observed_at = time.time()
+        # Earliest product-specific DOM result, before normalization/save.
+        # Only local validated observations; never trigger network/Telegram here.
+        if is_logged_in and is_active and isinstance(raw_products, list):
+            try:
+                from backend.collector_observation import observe_dom_batch
+                from utils import load_category_db
+                from config import DATABASE_PATH
+                observe_dom_batch(raw_products, 'yellow', observed_monotonic_ns,
+                                  trusted=True, observed_at=observed_at, db_path=DATABASE_PATH,
+                                  parse_stock=parse_stock, category_db=load_category_db())
+            except Exception as exc:
+                print('[FAVORITE_OUTBOX] Observation failed:', type(exc).__name__)
         raw_products = raw_products or []
 
         for p in raw_products:

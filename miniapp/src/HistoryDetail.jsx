@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 
 import { getAuthHeaders } from './api'
+import { formatSaleWindow } from './saleWindow'
 
 const API_BASE = '/api'
 
@@ -120,9 +121,11 @@ function CalendarHeatmap({ calendar, sessions: _sessions }) {
           if (!cell) return <div key={i} className="hd-cal-cell hd-cal-empty" />
           const type = cell.sales?.[0]?.sale_type
           const time = cell.sales?.[0]?.time
+          const typeLabel = type === 'green' ? 'Зелёные' : type === 'red' ? 'Красные' :
+            type === 'yellow' ? 'Жёлтые' : 'Скидка'
           const cls = type ? `hd-cal-cell hd-cal-${type}` : 'hd-cal-cell hd-cal-none'
           return (
-            <div key={i} className={cls} title={cell.sales ? `${cell.dateStr}: ${type} в ${time}` : ''}>
+            <div key={i} className={cls} title={cell.sales ? `${cell.dateStr}: ${typeLabel} в ${time}` : ''}>
               <span className="hd-cal-day">{cell.day}</span>
               {time && <span className="hd-cal-time">{time}</span>}
             </div>
@@ -131,9 +134,9 @@ function CalendarHeatmap({ calendar, sessions: _sessions }) {
       </div>
       <div className="hd-cal-legend">
         {/* eslint-disable react/forbid-dom-props -- TODO(v1.27): legend dots take TYPE_COLORS values; refactor via static class per type (e.g. .hd-legend-dot--green) */}
-        <span><i style={{ background: TYPE_COLORS.green }} /> Green</span>
-        <span><i style={{ background: TYPE_COLORS.red }} /> Red</span>
-        <span><i style={{ background: TYPE_COLORS.yellow }} /> Yellow</span>
+        <span><i style={{ background: TYPE_COLORS.green }} /> Зелёные</span>
+        <span><i style={{ background: TYPE_COLORS.red }} /> Красные</span>
+        <span><i style={{ background: TYPE_COLORS.yellow }} /> Жёлтые</span>
         <span><i style={{ background: 'rgba(255,255,255,0.06)' }} /> Нет скидки</span>
         {/* eslint-enable react/forbid-dom-props */}
       </div>
@@ -205,25 +208,28 @@ export default function HistoryDetail({ productId, onBack }) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [retry, setRetry] = useState(0)
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- TODO(v1.27+): refactor to `key={productId}` from parent or in-render setState; this is the legitimate "reset local state when prop changes" pattern the rule warns about
     setLoading(true)
+    setData(null)
     setError(null)
-    fetch(`${API_BASE}/history/product/${productId}`, {
-      headers: getAuthHeaders(),
-    })
-      .then(res => res.json())
-      .then(d => {
-        setData(d)
-        setLoading(false)
-      })
-      .catch(err => {
-        console.error('History detail error:', err)
-        setError('Не удалось загрузить данные')
-        setLoading(false)
-      })
-  }, [productId])
+    const controller = new AbortController()
+    let alive = true
+    let timer
+    Promise.race([
+      fetch(`${API_BASE}/history/product/${encodeURIComponent(productId)}`, { headers: getAuthHeaders(), signal: controller.signal })
+        .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json() }),
+      new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('History detail timeout')) }, 15000) })
+    ]).then(d => {
+      if (!alive) return
+      if (!d || !d.product || typeof d.product !== 'object' || Array.isArray(d.product) || (d.prediction?.calendar != null && !Array.isArray(d.prediction.calendar)) || (d.prediction != null && typeof d.prediction !== 'object') || (d.sessions != null && !Array.isArray(d.sessions))) throw new Error('Unexpected detail response')
+      setData(d)
+    }).catch(() => { if (alive) { setData(null); setError('Не удалось загрузить данные') } })
+      .finally(() => { clearTimeout(timer); if (alive) setLoading(false) })
+    return () => { alive = false; controller.abort(); clearTimeout(timer) }
+  }, [productId, retry])
 
   if (loading) {
     return (
@@ -248,6 +254,7 @@ export default function HistoryDetail({ productId, onBack }) {
         <div className="history-empty">
           <div className="history-empty__icon">😕</div>
           <div>{error || 'Данные не найдены'}</div>
+          <button className="history-chip active" onClick={() => setRetry(n => n + 1)}>Повторить</button>
         </div>
       </div>
     )
@@ -256,8 +263,8 @@ export default function HistoryDetail({ productId, onBack }) {
   const { product, prediction, sessions } = data
   const calendar = prediction?.calendar || []
   const typeColor = TYPE_COLORS[product?.last_sale_type] || TYPE_COLORS.green
-  const typeName = product?.last_sale_type === 'green' ? 'Green' :
-    product?.last_sale_type === 'red' ? 'Red' : 'Yellow'
+  const typeName = product?.last_sale_type === 'green' ? 'Зелёные' :
+    product?.last_sale_type === 'red' ? 'Красные' : 'Жёлтые'
 
   return (
     <div className="hd-page">
@@ -319,7 +326,7 @@ export default function HistoryDetail({ productId, onBack }) {
               <div className="hd-stat-label">обычное время</div>
             </div>
             <div className="hd-stat-box">
-              <div className="hd-stat-value">{prediction?.avg_window_min || 0}м</div>
+              <div className="hd-stat-value">{formatSaleWindow(prediction?.avg_window_min)}</div>
               <div className="hd-stat-label">окно ловли</div>
             </div>
             <div className="hd-stat-box">
@@ -329,7 +336,7 @@ export default function HistoryDetail({ productId, onBack }) {
           </div>
 
           {/* Prediction */}
-          {prediction?.confidence !== 'none' && (
+          {prediction && prediction.confidence !== 'none' && (
             <div className="hd-prediction">
               <div className="hd-section-title">🔮 Прогноз</div>
               <div className="hd-prediction-body">

@@ -371,7 +371,9 @@ class Notifier:
         new_count = await self.notify_new_products(admin_chat_id)
         
         # Notify users about favorites
-        fav_count = await self.notify_favorites()
+        # Favorite pushes belong exclusively to the durable outbox worker.
+        # Never fall back to the old periodic direct-send path, including when paused.
+        fav_count = 0
         
         # NOW mark all products as seen (BOT-04: after all users notified)
         self.mark_all_products_seen()

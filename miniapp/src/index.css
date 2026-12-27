@@ -2820,6 +2820,23 @@ body.cart-open {
 
 .history-filter-chips::-webkit-scrollbar { display: none; }
 
+/* Primary History filters wrap; group/subgroup horizontal scrolling is unchanged. */
+.history-filters > .history-filter-chips {
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-x: visible;
+}
+
+@media (max-width: 640px) {
+  /* The legacy root stylesheet may add 32px outside the History page. */
+  #root:has(.history-page) { padding-inline: 0; }
+  .history-page { padding-inline: var(--space-lg); }
+  .history-filters { flex-direction: column; align-items: stretch; }
+  .history-filters > .history-filter-chips { flex: 0 0 auto; }
+  .history-sort { align-self: flex-start; flex-wrap: wrap; max-width: 100%; }
+}
+
+
 .history-chip {
   padding: var(--space-sm) 12px;
   border-radius: 20px;
