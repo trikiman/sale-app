@@ -200,6 +200,10 @@ class Database:
             # Indices for group/subgroup filtering
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_catalog_group ON product_catalog(group_name)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_catalog_subgroup ON product_catalog(subgroup)")
+            # History page: covering indexes, so a cold cache reads the small index, not the whole catalog.
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_catalog_history ON product_catalog(total_sale_count, last_sale_at)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_catalog_groups_cover ON product_catalog(group_name, subgroup, total_sale_count)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_catalog_category ON product_catalog(category)")
     
     # User operations
     

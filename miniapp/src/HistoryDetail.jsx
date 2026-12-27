@@ -221,7 +221,7 @@ export default function HistoryDetail({ productId, onBack }) {
     Promise.race([
       fetch(`${API_BASE}/history/product/${encodeURIComponent(productId)}`, { headers: getAuthHeaders(), signal: controller.signal })
         .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json() }),
-      new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('History detail timeout')) }, 15000) })
+      new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('History detail timeout')) }, 45000) })
     ]).then(d => {
       if (!alive) return
       if (!d || !d.product || typeof d.product !== 'object' || Array.isArray(d.product) || (d.prediction?.calendar != null && !Array.isArray(d.prediction.calendar)) || (d.prediction != null && typeof d.prediction !== 'object') || (d.sessions != null && !Array.isArray(d.sessions))) throw new Error('Unexpected detail response')

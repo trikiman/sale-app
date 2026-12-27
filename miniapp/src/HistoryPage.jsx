@@ -307,7 +307,7 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
     if (!req || req !== activeRequest.current || req.pending || (append && pageNum <= (req.lastPage || 0))) return
     req.pending = true
     if (req.controller.signal.aborted) req.controller = new AbortController()
-    const deadline = Date.now() + 15000
+    const deadline = Date.now() + 45000
     if (append) setLoadingMore(true)
     else { setLoading(true); setLoadError(null) }
     const current = () => req === activeRequest.current
@@ -377,7 +377,7 @@ export default function HistoryPage({ onBack, onOpenDetail, favorites = new Set(
     const controller = new AbortController()
     let alive = true
     setGroupError(false)
-    const timer = setTimeout(() => controller.abort(), 15000)
+    const timer = setTimeout(() => controller.abort(), 45000)
     fetch(`${API_BASE}/groups?scope=${groupsScope}`, { signal: controller.signal })
       .then(r => { if (!r.ok) throw new Error('Groups unavailable'); return r.json() })
       .then(data => { if (!Array.isArray(data?.groups)) throw new Error('Invalid groups'); if (alive) { setAllGroups(data.groups); setLoadedGroupScope(groupsScope) } })
